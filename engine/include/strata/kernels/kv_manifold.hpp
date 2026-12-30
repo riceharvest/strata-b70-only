@@ -196,13 +196,17 @@ STRATA_HD inline uint8_t manifold_quant_5b(float z) {
 
 /// Asymmetric optimal scale from sufficient statistics (yy = ||y||^2, cy = <c, y>, cc = ||c||^2, sigma = sqrt(yy/256)).
 STRATA_HD inline float manifold_optimal_scale(float yy, float cy, float cc, float sigma, bool is_value) {
-    if (sigma <= 0.0f) return 0.0f;
+    if (!(sigma > 0.0f)) return 0.0f;
+    float scale;
     if (!is_value) {
         // Keys: exact finite-D projection scale s_t* = ||y||_2^2 / <c, y>
-        return (cy > 1e-12f * yy) ? (yy / cy) : sigma;
+        scale = (cy > 1e-12f * yy) ? (yy / cy) : sigma;
+    } else {
+        // Values: MSE-optimal OLS scale <c, y> / ||c||_2^2
+        scale = (cc > 1e-12f) ? (cy / cc) : sigma;
     }
-    // Values: MSE-optimal OLS scale <c, y> / ||c||_2^2
-    return (cc > 1e-12f) ? (cy / cc) : sigma;
+    if (!(scale > 0.0f)) return 0.0f;
+    return scale > 65504.0f ? 65504.0f : scale;
 }
 
 /// Host reference quantizer for one 256-dim rotated head into `block_manifold_2b`.
@@ -374,8 +378,10 @@ void kv_append_manifold(uint8_t* k_mf, uint8_t* v_mf, const int32_t* page_table,
                         uint32_t* mf_sink_mask = nullptr);
 
 /// Capturable ManifoldKV gather: dequantizes selected cells into FP16 scratch (rotated domain).
+/// When `mf_sink_k`/`mf_sink_v`/`mf_sink_mask` are non-null, valid sink positions `< kManifoldNumSinks` copy exact FP16 sinks.
 void kv_gather_manifold_step(const uint8_t* k_mf, const uint8_t* v_mf, const int32_t* page_table, const int32_t* ids,
                              const int32_t* step, int64_t cap, int bits, const QsaShapes& s, uint16_t* k_scratch,
-                             uint16_t* v_scratch, void* stream);
+                             uint16_t* v_scratch, void* stream, const uint16_t* mf_sink_k = nullptr,
+                             const uint16_t* mf_sink_v = nullptr, const uint32_t* mf_sink_mask = nullptr);
 
 }  // namespace strata::kernels

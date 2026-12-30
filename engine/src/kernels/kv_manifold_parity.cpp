@@ -228,7 +228,7 @@ void test_bits(int bits, std::mt19937& rng) {
         std::printf("  [1/4] append batch + step matched host quantizer (%d tokens x %d heads, OK)\n", n_total, H);
     }
 
-    // 2. Verify kv_gather_manifold_step
+    // 2. Verify kv_gather_manifold_step WITHOUT and WITH exact FP16 sinks
     const int cap = 96;
     std::vector<int32_t> h_ids(cap);
     for (int i = 0; i < cap; ++i) h_ids[i] = i < 4 ? i : ((i * 5) % n_total);
@@ -260,10 +260,35 @@ void test_bits(int bits, std::mt19937& rng) {
         }
     }
     if (gather_bad > 0) {
-        std::fprintf(stderr, "FAIL [%db]: kv_gather_manifold_step had %ld mismatches\n", bits, gather_bad);
+        std::fprintf(stderr, "FAIL [%db]: kv_gather_manifold_step (no sinks) had %ld mismatches\n", bits, gather_bad);
         ++g_fail;
     } else {
-        std::printf("  [2/4] kv_gather_manifold_step bitwise match (%d cells, OK)\n", cap);
+        std::printf("  [2a/6] kv_gather_manifold_step (quantized) bitwise match (%d cells, OK)\n", cap);
+    }
+
+    k::kv_gather_manifold_step(d_k, d_v, d_table, d_ids, d_step, cap, bits, s, d_ks, d_vs, nullptr,
+                               d_sink_k, d_sink_v, d_sink_mask);
+    ck(cudaDeviceSynchronize(), "kv_gather_manifold_step (sinks)");
+    ck(cudaMemcpy(h_ks.data(), d_ks, h_ks.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "ks sink D2H");
+    ck(cudaMemcpy(h_vs.data(), d_vs, h_vs.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "vs sink D2H");
+    long gather_sink_bad = 0;
+    for (int i = 0; i < cap; ++i) {
+        const int cell = h_ids[i];
+        for (int h = 0; h < H; ++h) {
+            for (int d = 0; d < D; ++d) {
+                const size_t idx_s = ((size_t) i * H + h) * D + d;
+                const size_t idx_r = ((size_t) cell * H + h) * D + d;
+                if (h_ks[idx_s] != k::f16_from_f32(ref_k_sink[idx_r]) ||
+                    h_vs[idx_s] != k::f16_from_f32(ref_v_sink[idx_r]))
+                    ++gather_sink_bad;
+            }
+        }
+    }
+    if (gather_sink_bad > 0) {
+        std::fprintf(stderr, "FAIL [%db]: kv_gather_manifold_step (with sinks) had %ld mismatches\n", bits, gather_sink_bad);
+        ++g_fail;
+    } else {
+        std::printf("  [2b/6] kv_gather_manifold_step (with exact 4-tok FP16 sinks) bitwise match (%d cells, OK)\n", cap);
     }
 
     // 3 & 4. Verify fused qsa_decode_attn_step & qsa_decode_attn_batch WITHOUT and WITH exact FP16 sinks
@@ -292,10 +317,16 @@ void test_bits(int bits, std::mt19937& rng) {
         }
         k::qsa_decode_attn_step(d_q, pools, d_ids, d_step, cap, s, d_scratch, d_attn, nullptr);
         k::qsa_decode_attn_batch(d_q, pools, d_ids, d_step, cap, s, d_scratch, d_attn_b, 1, nullptr);
+        // Also explicitly exercise daily_chunk=1 (attn_chunk_kernel_pre75, where KV_MODE >= 4 must cover manifold_4b)
+        float* d_attn_pre75 = dalloc<float>((size_t) NH * D);
+        k::qsa_decode_attn_chunks_only(d_q, pools, d_ids, d_step, cap, s, d_scratch, 1, 1, nullptr);
+        k::qsa_decode_attn_merge_only(d_step, cap, s, d_scratch, d_attn_pre75, 1, 1, nullptr);
         ck(cudaDeviceSynchronize(), "qsa_decode_attn");
-        std::vector<float> h_attn((size_t) NH * D), h_attn_b((size_t) NH * D);
+        std::vector<float> h_attn((size_t) NH * D), h_attn_b((size_t) NH * D), h_attn_p75((size_t) NH * D);
         ck(cudaMemcpy(h_attn.data(), d_attn, h_attn.size() * sizeof(float), cudaMemcpyDeviceToHost), "attn D2H");
         ck(cudaMemcpy(h_attn_b.data(), d_attn_b, h_attn_b.size() * sizeof(float), cudaMemcpyDeviceToHost), "attn_b D2H");
+        ck(cudaMemcpy(h_attn_p75.data(), d_attn_pre75, h_attn_p75.size() * sizeof(float), cudaMemcpyDeviceToHost), "attn_p75 D2H");
+        cudaFree(d_attn_pre75);
 
         std::vector<float> ref_attn((size_t) NH * D, 0.0f);
         const float scale = 1.0f / std::sqrt((float) D);
@@ -327,21 +358,121 @@ void test_bits(int bits, std::mt19937& rng) {
                 ref_attn[(size_t) qh * D + d] = (float) acc;
             }
         }
-        double max_step = 0.0, max_batch = 0.0;
+        double max_step = 0.0, max_batch = 0.0, max_p75 = 0.0;
         for (size_t i = 0; i < h_attn.size(); ++i) {
             max_step = std::max(max_step, (double) std::fabs(h_attn[i] - ref_attn[i]));
             max_batch = std::max(max_batch, (double) std::fabs(h_attn_b[i] - ref_attn[i]));
+            max_p75 = std::max(max_p75, (double) std::fabs(h_attn_p75[i] - ref_attn[i]));
         }
-        if (max_step > 1e-4 || max_batch > 1e-4) {
-            std::fprintf(stderr, "FAIL [%db %s]: step=%e batch=%e\n", bits, label, max_step, max_batch);
+        if (max_step > 1e-4 || max_batch > 1e-4 || max_p75 > 1e-4) {
+            std::fprintf(stderr, "FAIL [%db %s]: step=%e batch=%e pre75=%e\n", bits, label, max_step, max_batch, max_p75);
             ++g_fail;
         } else {
-            std::printf("  %s parity vs FP32 ref (step=%e, batch=%e, OK)\n", label, max_step, max_batch);
+            std::printf("  %s parity vs FP32 ref (step=%e, batch=%e, pre75=%e, OK)\n", label, max_step, max_batch, max_p75);
         }
+        return ref_attn;
     };
 
-    run_attn_check(false, ref_k_deq, ref_v_deq, "[3/4] qsa_decode_attn (quantized)");
-    run_attn_check(true, ref_k_sink, ref_v_sink, "[4/4] qsa_decode_attn (with exact 4-tok FP16 sinks)");
+    run_attn_check(false, ref_k_deq, ref_v_deq, "[3/6] qsa_decode_attn (quantized)");
+    const auto ref_sink_attn = run_attn_check(true, ref_k_sink, ref_v_sink, "[4/6] qsa_decode_attn (with exact 4-tok FP16 sinks)");
+
+    // 5. Verify batched multi-slot qsa_decode_attn_slots (>8 slots for compact unpack_attn_slot path) WITH exact sinks
+    {
+        constexpr int n_slots = 10;
+        k::QsaAttnSlotPools sp{};
+        for (int z = 0; z < n_slots; ++z) {
+            sp.p[z].k_q4 = d_k;
+            sp.p[z].v_q4 = d_v;
+            sp.p[z].page_table = d_table;
+            sp.p[z].manifold_bits = (uint8_t) bits;
+            sp.p[z].mf_sink_k = d_sink_k;
+            sp.p[z].mf_sink_v = d_sink_v;
+            sp.p[z].mf_sink_mask = d_sink_mask;
+        }
+        std::vector<float> h_qm((size_t) n_slots * NH * D);
+        std::vector<int32_t> h_idsm((size_t) n_slots * cap);
+        std::vector<int32_t> h_stepm((size_t) n_slots * k::kStepCount);
+        for (int z = 0; z < n_slots; ++z) {
+            std::memcpy(h_qm.data() + (size_t) z * NH * D, h_q.data(), (size_t) NH * D * sizeof(float));
+            std::memcpy(h_idsm.data() + (size_t) z * cap, h_ids.data(), (size_t) cap * sizeof(int32_t));
+            std::memcpy(h_stepm.data() + (size_t) z * k::kStepCount, hstep, sizeof(hstep));
+        }
+        float* d_qm = dalloc<float>(h_qm.size());
+        int32_t* d_idsm = dalloc<int32_t>(h_idsm.size());
+        int32_t* d_stepm = dalloc<int32_t>(h_stepm.size());
+        float* d_scrm = dalloc<float>((size_t) n_slots * scratch_n);
+        float* d_attnm = dalloc<float>((size_t) n_slots * NH * D);
+        ck(cudaMemcpy(d_qm, h_qm.data(), h_qm.size() * sizeof(float), cudaMemcpyHostToDevice), "qm H2D");
+        ck(cudaMemcpy(d_idsm, h_idsm.data(), h_idsm.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "idsm H2D");
+        ck(cudaMemcpy(d_stepm, h_stepm.data(), h_stepm.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "stepm H2D");
+
+        const bool ok_slots = k::qsa_decode_attn_slots(d_qm, sp, d_idsm, d_stepm, cap, s, d_scrm, d_attnm, n_slots, nullptr);
+        ck(cudaDeviceSynchronize(), "qsa_decode_attn_slots");
+        std::vector<float> h_attnm((size_t) n_slots * NH * D);
+        ck(cudaMemcpy(h_attnm.data(), d_attnm, h_attnm.size() * sizeof(float), cudaMemcpyDeviceToHost), "attnm D2H");
+        double max_slots = 0.0;
+        for (int z = 0; z < n_slots; ++z) {
+            for (size_t i = 0; i < ref_sink_attn.size(); ++i) {
+                max_slots = std::max(max_slots, (double) std::fabs(h_attnm[(size_t) z * NH * D + i] - ref_sink_attn[i]));
+            }
+        }
+        if (!ok_slots || max_slots > 1e-4) {
+            std::fprintf(stderr, "FAIL [%db slots-with-sinks]: ok=%d max_err=%e\n", bits, (int) ok_slots, max_slots);
+            ++g_fail;
+        } else {
+            std::printf("  [5/6] qsa_decode_attn_slots (%d slots with exact sinks) parity (err=%e, OK)\n", n_slots, max_slots);
+        }
+        cudaFree(d_qm);
+        cudaFree(d_idsm);
+        cudaFree(d_stepm);
+        cudaFree(d_scrm);
+        cudaFree(d_attnm);
+    }
+
+    // 6. Adversarial extreme/NaN/Inf scale clamp check on GPU kv_append_manifold
+    {
+        std::vector<float> h_adv_k((size_t) 4 * H * D, 1.0f), h_adv_v((size_t) 4 * H * D, 1.0f);
+        for (int h = 0; h < H; ++h) {
+            for (int d = 0; d < D; ++d) {
+                const float sign = (d & 1) ? -1.0f : 1.0f;
+                h_adv_k[((size_t) 0 * H + h) * D + d] = sign * 1.0e5f;
+                h_adv_v[((size_t) 0 * H + h) * D + d] = sign * 1.0e5f;
+                h_adv_k[((size_t) 1 * H + h) * D + d] = sign * 1.0e20f;
+                h_adv_v[((size_t) 1 * H + h) * D + d] = sign * 1.0e20f;
+            }
+            h_adv_k[((size_t) 2 * H + h) * D + 7] = std::nanf("");
+            h_adv_v[((size_t) 2 * H + h) * D + 7] = std::nanf("");
+            h_adv_k[((size_t) 3 * H + h) * D + 13] = INFINITY;
+            h_adv_v[((size_t) 3 * H + h) * D + 13] = INFINITY;
+        }
+        float* d_ak = dalloc<float>(h_adv_k.size());
+        float* d_av = dalloc<float>(h_adv_v.size());
+        ck(cudaMemcpy(d_ak, h_adv_k.data(), h_adv_k.size() * sizeof(float), cudaMemcpyHostToDevice), "adv_k H2D");
+        ck(cudaMemcpy(d_av, h_adv_v.data(), h_adv_v.size() * sizeof(float), cudaMemcpyHostToDevice), "adv_v H2D");
+        k::kv_append_manifold(d_k, d_v, d_table, 0, 4, d_ak, d_av, bits, s, nullptr);
+        ck(cudaDeviceSynchronize(), "kv_append_manifold adv");
+        ck(cudaMemcpy(h_k_gpu.data(), d_k, pool_bytes, cudaMemcpyDeviceToHost), "adv_k D2H");
+        ck(cudaMemcpy(h_v_gpu.data(), d_v, pool_bytes, cudaMemcpyDeviceToHost), "adv_v D2H");
+        int nonfinite_scales = 0;
+        for (int t = 0; t < 4; ++t) {
+            for (int h = 0; h < H; ++h) {
+                const long long page = (long long) table[t / P];
+                const long long row = (page * H + h) * P + (t % P);
+                uint16_t kd = 0, vd = 0;
+                std::memcpy(&kd, h_k_gpu.data() + row * row_bytes, sizeof(uint16_t));
+                std::memcpy(&vd, h_v_gpu.data() + row * row_bytes, sizeof(uint16_t));
+                if ((kd & 0x7C00u) == 0x7C00u || (vd & 0x7C00u) == 0x7C00u) ++nonfinite_scales;
+            }
+        }
+        if (nonfinite_scales > 0) {
+            std::fprintf(stderr, "FAIL [%db adv]: %d non-finite FP16 scales emitted\n", bits, nonfinite_scales);
+            ++g_fail;
+        } else {
+            std::printf("  [6/6] adversarial extreme/NaN/Inf FP16 scale clamp (OK)\n");
+        }
+        cudaFree(d_ak);
+        cudaFree(d_av);
+    }
 
     cudaFree(d_table);
     cudaFree(d_k);

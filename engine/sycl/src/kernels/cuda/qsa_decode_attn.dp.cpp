@@ -656,7 +656,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
             float kk[NC][8];
 #pragma unroll
             for (int j = 0; j < NC; ++j) {
-                if constexpr (KV_MODE >= 5) {
+                if constexpr (KV_MODE >= 4) {
                     if (!load8_mf_sink(p, false, scell[cc[j]], kvh, n_kv_heads, lane * 8, kk[j]))
                         load8<KV_MODE>(p, false, srow[cc[j]], lane * 8, kk[j]);
                 } else {
@@ -688,7 +688,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
                     continue;
                 }
                 float k8[8];
-                if constexpr (KV_MODE >= 5) {
+                if constexpr (KV_MODE >= 4) {
                     if (!load8_mf_sink(p, false, scell[c], kvh, n_kv_heads, lane * 8, k8))
                         load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
                 } else {
@@ -745,7 +745,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
         const long long r0 = srow[c], r1 = srow[c + 1], r2 = srow[c + 2], r3 = srow[c + 3];
         if ((r0 | r1 | r2 | r3) < 0) break;
         float v0, v1, v2, v3;
-        if constexpr (KV_MODE >= 5) {
+        if constexpr (KV_MODE >= 4) {
             if (!load_v1_mf_sink(p, scell[c], kvh, n_kv_heads, t, v0)) v0 = load_v1<KV_MODE>(p, r0, t);
             if (!load_v1_mf_sink(p, scell[c + 1], kvh, n_kv_heads, t, v1)) v1 = load_v1<KV_MODE>(p, r1, t);
             if (!load_v1_mf_sink(p, scell[c + 2], kvh, n_kv_heads, t, v2)) v2 = load_v1<KV_MODE>(p, r2, t);
@@ -762,7 +762,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
     for (; c < n_here; ++c) {
         if (srow[c] < 0) continue;   // masked above, weight 0
         float v;
-        if constexpr (KV_MODE >= 5) {
+        if constexpr (KV_MODE >= 4) {
             if (!load_v1_mf_sink(p, scell[c], kvh, n_kv_heads, t, v)) v = load_v1<KV_MODE>(p, srow[c], t);
         } else {
             v = load_v1<KV_MODE>(p, srow[c], t);
@@ -1082,7 +1082,7 @@ __dpct_inline__ void attn_chunk_percell_kernel(const float *__restrict__ q, QsaA
         for (int h = 0; h < G; ++h) acc_s[h] = 0.0f;
         for (int d = 0; d < HD; d += 16) {
             float kf[16];
-            if constexpr (KV_MODE >= 5) {
+            if constexpr (KV_MODE >= 4) {
                 if (!load8_mf_sink(p, false, scell[c], kvh, n_kv_heads, d, kf) ||
                     !load8_mf_sink(p, false, scell[c], kvh, n_kv_heads, d + 8, kf + 8)) {
                     load16_k<KV_MODE>(p, srow[c], d, kf);
@@ -1127,7 +1127,7 @@ __dpct_inline__ void attn_chunk_percell_kernel(const float *__restrict__ q, QsaA
     for (int c = 0; c < n_here; ++c) {
         if (srow[c] < 0) continue;   // masked above, weight 0
         float v;
-        if constexpr (KV_MODE >= 5) {
+        if constexpr (KV_MODE >= 4) {
             if (!load_v1_mf_sink(p, scell[c], kvh, n_kv_heads, t, v))
                 v = load1_v<KV_MODE == 3 ? 2 : KV_MODE>(p, srow[c], t);
         } else {
@@ -1883,7 +1883,7 @@ chunk_down_kernel(const float *__restrict__ q, QsaAttnPools p,
             continue;
         }
         float k8[8];
-        if constexpr (KV_MODE >= 5) {
+        if constexpr (KV_MODE >= 4) {
             if (!load8_mf_sink(p, false, scell[c], kvh, n_kv_heads, lane * 8, k8))
                 load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
         } else {

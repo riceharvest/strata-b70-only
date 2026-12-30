@@ -543,6 +543,27 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         if (trace)
             kv_save_trace().copy += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
     }
+    image.mf_sink_mask = 0;
+    image.mf_sink_k.clear();
+    image.mf_sink_v.clear();
+    if (st.kv_manifold_bits != 0 && st.mf_sink_k && st.mf_sink_v && st.mf_sink_mask) {
+        uint32_t mask = 0;
+        if (!transfer(&mask, st.mf_sink_mask, sizeof(uint32_t), error)) return false;
+        const uint32_t upto_mask = upto <= 0 ? 0u : (upto >= strata::kernels::kManifoldNumSinks ? ((1u << strata::kernels::kManifoldNumSinks) - 1u) : ((1u << (unsigned) upto) - 1u));
+        mask &= upto_mask;
+        if (mask != 0) {
+            const size_t elems = (size_t) strata::kernels::kManifoldNumSinks * (size_t) g.n_head_kv * (size_t) g.head_dim;
+            image.mf_sink_k.resize(elems);
+            image.mf_sink_v.resize(elems);
+            if (!transfer(image.mf_sink_k.data(), st.mf_sink_k, elems * sizeof(uint16_t), error) ||
+                !transfer(image.mf_sink_v.data(), st.mf_sink_v, elems * sizeof(uint16_t), error)) {
+                image.mf_sink_k.clear();
+                image.mf_sink_v.clear();
+                return false;
+            }
+            image.mf_sink_mask = mask;
+        }
+    }
     return true;
 }
 
@@ -568,10 +589,32 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
 }
 
 namespace {
+uint32_t mf_upto_mask(int64_t upto) {
+    if (upto <= 0) return 0u;
+    if (upto >= strata::kernels::kManifoldNumSinks) return (1u << strata::kernels::kManifoldNumSinks) - 1u;
+    return (1u << (unsigned) upto) - 1u;
+}
+
+bool restore_mf_sinks(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
+                      int64_t upto, std::string& error) {
+    if (st.mf_sink_mask == nullptr) return true;
+    const size_t elems = (size_t) strata::kernels::kManifoldNumSinks * (size_t) g.n_head_kv * (size_t) g.head_dim;
+    const uint32_t mask = image.mf_sink_mask & mf_upto_mask(upto);
+    if (st.kv_manifold_bits != 0 && mask != 0 && st.mf_sink_k != nullptr && st.mf_sink_v != nullptr &&
+        image.mf_sink_k.size() == elems && image.mf_sink_v.size() == elems) {
+        return transfer(st.mf_sink_k, image.mf_sink_k.data(), elems * sizeof(uint16_t), error) &&
+               transfer(st.mf_sink_v, image.mf_sink_v.data(), elems * sizeof(uint16_t), error) &&
+               transfer(st.mf_sink_mask, &mask, sizeof(uint32_t), error);
+    }
+    const uint32_t zero = 0;
+    return transfer(st.mf_sink_mask, &zero, sizeof(uint32_t), error);
+}
+
 // After the authoritative pools were rewritten: the VRAM slots of a streamed state still hold the outgoing
 // conversation, so resolve must refill them before any attention reads (shared by restore and direct copy).
-bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
-    if (st.mf_sink_mask != nullptr) cudaMemset(st.mf_sink_mask, 0, sizeof(uint32_t));
+bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error,
+                       bool clear_mf_sinks = true) {
+    if (clear_mf_sinks && st.mf_sink_mask != nullptr) cudaMemset(st.mf_sink_mask, 0, sizeof(uint32_t));
     if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, nullptr);
     if (st.kv_mode == 2 && upto > 0) {
         auto shapes = strata::kernels::qsa_real_shapes();
@@ -658,6 +701,33 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
         const cudaError_t e = conversation_detail::copy_nonblocking(dst[i], src[i], sizes[i], queued);
         if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
     }
+    bool copied_sinks = false;
+    if (from.kv_manifold_bits != 0 && from.mf_sink_k && to.mf_sink_k && from.mf_sink_v && to.mf_sink_v &&
+        from.mf_sink_mask && to.mf_sink_mask) {
+        const size_t sink_bytes = (size_t) strata::kernels::kManifoldNumSinks * (size_t) g.n_head_kv *
+                                  (size_t) g.head_dim * sizeof(uint16_t);
+        const cudaError_t ek = conversation_detail::copy_nonblocking(to.mf_sink_k, from.mf_sink_k, sink_bytes, queued);
+        const cudaError_t ev = (ek == cudaSuccess)
+                                   ? conversation_detail::copy_nonblocking(to.mf_sink_v, from.mf_sink_v, sink_bytes, queued)
+                                   : ek;
+        if (ev != cudaSuccess) {
+            error = std::string("conversation snapshot direct sink copy: ") + cudaGetErrorString(ev);
+            return false;
+        }
+        if (upto >= strata::kernels::kManifoldNumSinks) {
+            const cudaError_t em = conversation_detail::copy_nonblocking(to.mf_sink_mask, from.mf_sink_mask, sizeof(uint32_t), queued);
+            if (em != cudaSuccess) {
+                error = std::string("conversation snapshot direct sink mask copy: ") + cudaGetErrorString(em);
+                return false;
+            }
+        } else {
+            uint32_t mask = 0;
+            if (!transfer(&mask, from.mf_sink_mask, sizeof(uint32_t), error)) return false;
+            mask &= mf_upto_mask(upto);
+            if (!transfer(to.mf_sink_mask, &mask, sizeof(uint32_t), error)) return false;
+        }
+        copied_sinks = true;
+    }
     if (queued && to.kv_mode != 0) {
         const cudaError_t e = conversation_detail::order_after_queued();
         if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
@@ -670,7 +740,7 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
         error = std::string("conversation snapshot residency copy: ") + cudaGetErrorString(status);
         return false;
     }
-    return refresh_residency(to, g, upto, error);
+    return refresh_residency(to, g, upto, error, !copied_sinks);
 }
 
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
@@ -687,7 +757,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     if (slot != nullptr) {
         for (size_t i = 0; i < src.size(); ++i)
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
-        return refresh_residency(st, g, upto, error);
+        return restore_mf_sinks(image, st, g, upto, error) && refresh_residency(st, g, upto, error, false);
     }
     if (park_host_memcpy_on() && st.kv_mode != 0) {
         std::vector<HostCopySpan> host_spans;
@@ -702,13 +772,13 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
         if (!src[4]->visit(0, src[4]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
             })) return false;
-        return refresh_residency(st, g, upto, error);
+        return restore_mf_sinks(image, st, g, upto, error) && refresh_residency(st, g, upto, error, false);
     }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
-    return refresh_residency(st, g, upto, error);
+    return restore_mf_sinks(image, st, g, upto, error) && refresh_residency(st, g, upto, error, false);
 }
 
 bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
@@ -733,7 +803,7 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     if (slot != nullptr) {
         for (size_t i = 0; i < src.size(); ++i)
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
-        return refresh_residency(st, g, upto, error);
+        return restore_mf_sinks(image, st, g, upto, error) && refresh_residency(st, g, upto, error, false);
     }
     if (park_host_memcpy_on() && st.kv_mode != 0) {
         std::vector<HostCopySpan> host_spans;
@@ -748,13 +818,13 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         if (!src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
             })) return false;
-        return refresh_residency(st, g, upto, error);
+        return restore_mf_sinks(image, st, g, upto, error) && refresh_residency(st, g, upto, error, false);
     }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
-    return refresh_residency(st, g, upto, error);
+    return restore_mf_sinks(image, st, g, upto, error) && refresh_residency(st, g, upto, error, false);
 }
 
 bool conversation_kv_part_sizes(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index,
@@ -1002,6 +1072,9 @@ void conversation_kv_swap_publish(ConversationSwapPlan& plan, SavedConversation&
         kv.format = layer.format; kv.cells = layer.cells; kv.heads = g.n_head_kv; kv.head_dim = g.head_dim;
         kv.page_size = layer.page_size; kv.pooled_rows = layer.pooled_rows; kv.idx_dim = g.idx_key_dim;
         kv.dev_tag = 0;
+        kv.mf_sink_mask = 0;
+        kv.mf_sink_k.clear();
+        kv.mf_sink_v.clear();
     }
     outgoing.kv = std::move(incoming.kv);
 }

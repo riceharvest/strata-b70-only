@@ -92,8 +92,12 @@ struct ConversationKv {
     // are retained for the next park (ConversationCache::retain), and go in any order.  Last member: it goes before
     // any buffer.
     std::shared_ptr<void> pending;
+    // ManifoldKV exact 4-token FP16 attention sinks (host snapshot copy; 0/empty for non-ManifoldKV or disk restores).
+    std::vector<uint16_t> mf_sink_k, mf_sink_v;
+    uint32_t mf_sink_mask = 0;
     size_t bytes() const {
-        return k.bytes() + v.bytes() + k_scale.bytes() + v_scale.bytes() + pooled.bytes();
+        return k.bytes() + v.bytes() + k_scale.bytes() + v_scale.bytes() + pooled.bytes() +
+               mf_sink_k.capacity() * sizeof(uint16_t) + mf_sink_v.capacity() * sizeof(uint16_t);
     }
 };
 

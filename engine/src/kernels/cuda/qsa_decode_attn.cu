@@ -495,10 +495,10 @@ constexpr int kLegacyAttnSlots = 8;
 struct QsaAttnLegacySlots { QsaAttnPools p[kLegacyAttnSlots]; };
 static_assert(sizeof(QsaAttnLegacySlots) + 256 <= 4096, "kernel parameter budget");
 
-// Each homogeneous KV mode uses at most five pointers, including its page table.
-struct QsaAttnSlotPtrs { const void* k; const void* v; const uint16_t* ks; const uint16_t* vs; const int32_t* pages; };
+// Each homogeneous KV mode uses at most six pointers, including its page table and optional ManifoldKV sink mask.
+struct QsaAttnSlotPtrs { const void* k; const void* v; const uint16_t* ks; const uint16_t* vs; const uint32_t* mask; const int32_t* pages; };
 struct QsaAttnSlotPtrs64 { QsaAttnSlotPtrs p[kQsaAttnMaxSlots]; };
-static_assert(sizeof(QsaAttnSlotPtrs) == 5 * sizeof(void*), "unexpected pointer layout");
+static_assert(sizeof(QsaAttnSlotPtrs) == 6 * sizeof(void*), "unexpected pointer layout");
 static_assert(sizeof(QsaAttnSlotPtrs64) + 256 <= 3840, "kernel parameter budget");
 
 template <int MODE>
@@ -512,10 +512,10 @@ __device__ __forceinline__ QsaAttnPools unpack_attn_slot(const QsaAttnSlotPtrs& 
     if constexpr (MODE == 0) { p.k_pool = (const uint16_t*) x.k; p.v_pool = (const uint16_t*) x.v; }
     else if constexpr (MODE == 1) { p.k_q = (const int8_t*) x.k; p.v_q = (const int8_t*) x.v; p.k_scale = x.ks; p.v_scale = x.vs; }
     else if constexpr (MODE == 2) { p.k_q4 = (const uint8_t*) x.k; p.v_q4 = (const uint8_t*) x.v; }
-    else if constexpr (MODE == 4) { p.k_q4 = (const uint8_t*) x.k; p.v_q4 = (const uint8_t*) x.v; p.manifold_bits = 4; }
-    else if constexpr (MODE == 5) { p.k_q4 = (const uint8_t*) x.k; p.v_q4 = (const uint8_t*) x.v; p.manifold_bits = 2; }
-    else if constexpr (MODE == 6) { p.k_q4 = (const uint8_t*) x.k; p.v_q4 = (const uint8_t*) x.v; p.manifold_bits = 3; }
-    else if constexpr (MODE == 7) { p.k_q4 = (const uint8_t*) x.k; p.v_q4 = (const uint8_t*) x.v; p.manifold_bits = 5; }
+    else if constexpr (MODE == 4) { p.k_q4 = (const uint8_t*) x.k; p.v_q4 = (const uint8_t*) x.v; p.mf_sink_k = x.ks; p.mf_sink_v = x.vs; p.mf_sink_mask = x.mask; p.manifold_bits = 4; }
+    else if constexpr (MODE == 5) { p.k_q4 = (const uint8_t*) x.k; p.v_q4 = (const uint8_t*) x.v; p.mf_sink_k = x.ks; p.mf_sink_v = x.vs; p.mf_sink_mask = x.mask; p.manifold_bits = 2; }
+    else if constexpr (MODE == 6) { p.k_q4 = (const uint8_t*) x.k; p.v_q4 = (const uint8_t*) x.v; p.mf_sink_k = x.ks; p.mf_sink_v = x.vs; p.mf_sink_mask = x.mask; p.manifold_bits = 3; }
+    else if constexpr (MODE == 7) { p.k_q4 = (const uint8_t*) x.k; p.v_q4 = (const uint8_t*) x.v; p.mf_sink_k = x.ks; p.mf_sink_v = x.vs; p.mf_sink_mask = x.mask; p.manifold_bits = 5; }
     else { p.k_q = (const int8_t*) x.k; p.v_q4 = (const uint8_t*) x.v; p.k_scale = x.ks; }
     return p;
 }
@@ -878,7 +878,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
             float kk[NC][8];
 #pragma unroll
             for (int j = 0; j < NC; ++j) {
-                if constexpr (KV_MODE >= 5) {
+                if constexpr (KV_MODE >= 4) {
                     if (!load8_mf_sink(p, false, scell[cc[j]], kvh, n_kv_heads, lane * 8, kk[j]))
                         load8<KV_MODE>(p, false, srow[cc[j]], lane * 8, kk[j]);
                 } else {
@@ -910,7 +910,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
                     continue;
                 }
                 float k8[8];
-                if constexpr (KV_MODE >= 5) {
+                if constexpr (KV_MODE >= 4) {
                     if (!load8_mf_sink(p, false, scell[c], kvh, n_kv_heads, lane * 8, k8))
                         load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
                 } else {
@@ -960,7 +960,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
         const long long r0 = srow[c], r1 = srow[c + 1], r2 = srow[c + 2], r3 = srow[c + 3];
         if ((r0 | r1 | r2 | r3) < 0) break;
         float v0, v1, v2, v3;
-        if constexpr (KV_MODE >= 5) {
+        if constexpr (KV_MODE >= 4) {
             if (!load_v1_mf_sink(p, scell[c], kvh, n_kv_heads, t, v0)) v0 = load_v1<KV_MODE>(p, r0, t);
             if (!load_v1_mf_sink(p, scell[c + 1], kvh, n_kv_heads, t, v1)) v1 = load_v1<KV_MODE>(p, r1, t);
             if (!load_v1_mf_sink(p, scell[c + 2], kvh, n_kv_heads, t, v2)) v2 = load_v1<KV_MODE>(p, r2, t);
@@ -977,7 +977,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
     for (; c < n_here; ++c) {
         if (srow[c] < 0) continue;   // masked above, weight 0
         float v;
-        if constexpr (KV_MODE >= 5) {
+        if constexpr (KV_MODE >= 4) {
             if (!load_v1_mf_sink(p, scell[c], kvh, n_kv_heads, t, v)) v = load_v1<KV_MODE>(p, srow[c], t);
         } else {
             v = load_v1<KV_MODE>(p, srow[c], t);
@@ -1524,7 +1524,12 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
         auto& d = compact.p[z];
         d.k = kv_mode == 0 ? (const void*)p.k_pool : (kv_mode == 2 || kv_mode >= 4) ? (const void*)p.k_q4 : (const void*)p.k_q;
         d.v = kv_mode == 0 ? (const void*)p.v_pool : kv_mode == 1 ? (const void*)p.v_q : (const void*)p.v_q4;
-        d.ks = p.k_scale; d.vs = p.v_scale; d.pages = p.page_table;
+        if (kv_mode >= 4) {
+            d.ks = p.mf_sink_k; d.vs = p.mf_sink_v; d.mask = p.mf_sink_mask;
+        } else {
+            d.ks = p.k_scale; d.vs = p.v_scale; d.mask = nullptr;
+        }
+        d.pages = p.page_table;
     }
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     cudaStream_t st = (cudaStream_t) stream;

@@ -249,10 +249,35 @@ void test_bits(sycl::queue& q, int bits, std::mt19937& rng) {
         }
     }
     if (gather_bad > 0) {
-        std::fprintf(stderr, "FAIL [%db]: kv_gather_manifold_step had %ld mismatches\n", bits, gather_bad);
+        std::fprintf(stderr, "FAIL [%db]: kv_gather_manifold_step (no sinks) had %ld mismatches\n", bits, gather_bad);
         ++g_fail;
     } else {
-        std::printf("  [2/4] kv_gather_manifold_step bitwise match (%d cells, OK)\n", cap);
+        std::printf("  [2a/5] kv_gather_manifold_step (quantized) bitwise match (%d cells, OK)\n", cap);
+    }
+
+    k::kv_gather_manifold_step(d_k, d_v, d_table, d_ids, d_step, cap, bits, s, d_ks, d_vs, nullptr,
+                               d_sink_k, d_sink_v, d_sink_mask);
+    q.wait();
+    q.memcpy(h_ks.data(), d_ks, h_ks.size() * sizeof(uint16_t)).wait();
+    q.memcpy(h_vs.data(), d_vs, h_vs.size() * sizeof(uint16_t)).wait();
+    long gather_sink_bad = 0;
+    for (int i = 0; i < cap; ++i) {
+        const int cell = h_ids[i];
+        for (int h = 0; h < H; ++h) {
+            for (int d = 0; d < D; ++d) {
+                const size_t idx_s = ((size_t) i * H + h) * D + d;
+                const size_t idx_r = ((size_t) cell * H + h) * D + d;
+                if (h_ks[idx_s] != k::f16_from_f32(ref_k_sink[idx_r]) ||
+                    h_vs[idx_s] != k::f16_from_f32(ref_v_sink[idx_r]))
+                    ++gather_sink_bad;
+            }
+        }
+    }
+    if (gather_sink_bad > 0) {
+        std::fprintf(stderr, "FAIL [%db]: kv_gather_manifold_step (with sinks) had %ld mismatches\n", bits, gather_sink_bad);
+        ++g_fail;
+    } else {
+        std::printf("  [2b/5] kv_gather_manifold_step (with exact 4-tok FP16 sinks) bitwise match (%d cells, OK)\n", cap);
     }
 
     std::vector<float> h_q((size_t) NH * D);
@@ -328,8 +353,53 @@ void test_bits(sycl::queue& q, int bits, std::mt19937& rng) {
         }
     };
 
-    run_attn_check(false, ref_k_deq, ref_v_deq, "[3/4] qsa_decode_attn (quantized)");
-    run_attn_check(true, ref_k_sink, ref_v_sink, "[4/4] qsa_decode_attn (with exact 4-tok FP16 sinks)");
+    run_attn_check(false, ref_k_deq, ref_v_deq, "[3/5] qsa_decode_attn (quantized)");
+    run_attn_check(true, ref_k_sink, ref_v_sink, "[4/5] qsa_decode_attn (with exact 4-tok FP16 sinks)");
+
+    // 5. Adversarial extreme/NaN/Inf scale clamp check on SYCL kv_append_manifold
+    {
+        std::vector<float> h_adv_k((size_t) 4 * H * D, 1.0f), h_adv_v((size_t) 4 * H * D, 1.0f);
+        for (int h = 0; h < H; ++h) {
+            for (int d = 0; d < D; ++d) {
+                const float sign = (d & 1) ? -1.0f : 1.0f;
+                h_adv_k[((size_t) 0 * H + h) * D + d] = sign * 1.0e5f;
+                h_adv_v[((size_t) 0 * H + h) * D + d] = sign * 1.0e5f;
+                h_adv_k[((size_t) 1 * H + h) * D + d] = sign * 1.0e20f;
+                h_adv_v[((size_t) 1 * H + h) * D + d] = sign * 1.0e20f;
+            }
+            h_adv_k[((size_t) 2 * H + h) * D + 7] = std::nanf("");
+            h_adv_v[((size_t) 2 * H + h) * D + 7] = std::nanf("");
+            h_adv_k[((size_t) 3 * H + h) * D + 13] = INFINITY;
+            h_adv_v[((size_t) 3 * H + h) * D + 13] = INFINITY;
+        }
+        float* d_ak = dalloc<float>(q, h_adv_k.size());
+        float* d_av = dalloc<float>(q, h_adv_v.size());
+        q.memcpy(d_ak, h_adv_k.data(), h_adv_k.size() * sizeof(float)).wait();
+        q.memcpy(d_av, h_adv_v.data(), h_adv_v.size() * sizeof(float)).wait();
+        k::kv_append_manifold(d_k, d_v, d_table, 0, 4, d_ak, d_av, bits, s, nullptr);
+        q.wait();
+        q.memcpy(h_k_gpu.data(), d_k, pool_bytes).wait();
+        q.memcpy(h_v_gpu.data(), d_v, pool_bytes).wait();
+        int nonfinite_scales = 0;
+        for (int t = 0; t < 4; ++t) {
+            for (int h = 0; h < H; ++h) {
+                const long long page = (long long) table[t / P];
+                const long long row = (page * H + h) * P + (t % P);
+                uint16_t kd = 0, vd = 0;
+                std::memcpy(&kd, h_k_gpu.data() + row * row_bytes, sizeof(uint16_t));
+                std::memcpy(&vd, h_v_gpu.data() + row * row_bytes, sizeof(uint16_t));
+                if ((kd & 0x7C00u) == 0x7C00u || (vd & 0x7C00u) == 0x7C00u) ++nonfinite_scales;
+            }
+        }
+        if (nonfinite_scales > 0) {
+            std::fprintf(stderr, "FAIL [%db adv]: %d non-finite FP16 scales emitted\n", bits, nonfinite_scales);
+            ++g_fail;
+        } else {
+            std::printf("  [5/5] adversarial extreme/NaN/Inf FP16 scale clamp (OK)\n");
+        }
+        sycl::free(d_ak, q);
+        sycl::free(d_av, q);
+    }
 
     sycl::free(d_table, q);
     sycl::free(d_k, q);

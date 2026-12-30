@@ -880,7 +880,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.mf_sink_k = c.take<uint16_t>(sink_elems);
         st.mf_sink_v = c.take<uint16_t>(sink_elems);
         st.mf_sink_mask = c.take<uint32_t>(1);
-        strata::q_of(nullptr)->memset(st.mf_sink_mask, 0, sizeof(uint32_t)).wait();
+        if (st.mf_sink_mask != nullptr) strata::q_of(nullptr)->memset(st.mf_sink_mask, 0, sizeof(uint32_t)).wait();
     }
     st.idx_pooled_rows = p.pooled_rows;
     st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
@@ -1350,7 +1350,7 @@ int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
         strata::kernels::kv_gather_q4_step(st.v_q4, st.v_q4, st.page_table, b.ids, st.step, cap, s,
                                            b.v_scratch, b.v_scratch, stream);
     }
-    else if (st.kv_manifold_bits != 0) strata::kernels::kv_gather_manifold_step(st.k_q4, st.v_q4, st.page_table, b.ids, st.step, cap, st.kv_manifold_bits, s, b.k_scratch, b.v_scratch, stream);
+    else if (st.kv_manifold_bits != 0) strata::kernels::kv_gather_manifold_step(st.k_q4, st.v_q4, st.page_table, b.ids, st.step, cap, st.kv_manifold_bits, s, b.k_scratch, b.v_scratch, stream, st.mf_sink_k, st.mf_sink_v, st.mf_sink_mask);
     else if (st.kv_q4) strata::kernels::kv_gather_q4_step(st.k_q4, st.v_q4, st.page_table, b.ids, st.step, cap, s, b.k_scratch, b.v_scratch, stream);
     else if (st.kv_int8) kv_gather_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, b.ids, st.step, cap, s,                                 b.k_scratch, b.v_scratch, stream);    else kv_gather_step(st.k_pool, st.v_pool, st.page_table, b.ids, st.step, cap, s, b.k_scratch, b.v_scratch,                   stream);    if (native_flash_attn_short) {
     if (st.max_cells < 1 || st.max_cells > 256 || !st.attention_status || !st.host_step) {

@@ -206,6 +206,27 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
             })) return false;
         if (reused_bytes) *reused_bytes += keep;
     }
+    image.mf_sink_mask = 0;
+    image.mf_sink_k.clear();
+    image.mf_sink_v.clear();
+    if (st.kv_manifold_bits != 0 && st.mf_sink_k && st.mf_sink_v && st.mf_sink_mask) {
+        uint32_t mask = 0;
+        if (!transfer(&mask, st.mf_sink_mask, sizeof(uint32_t), error)) return false;
+        const uint32_t upto_mask = upto <= 0 ? 0u : (upto >= strata::kernels::kManifoldNumSinks ? ((1u << strata::kernels::kManifoldNumSinks) - 1u) : ((1u << (unsigned) upto) - 1u));
+        mask &= upto_mask;
+        if (mask != 0) {
+            const size_t elems = (size_t) strata::kernels::kManifoldNumSinks * (size_t) g.n_head_kv * (size_t) g.head_dim;
+            image.mf_sink_k.resize(elems);
+            image.mf_sink_v.resize(elems);
+            if (!transfer(image.mf_sink_k.data(), st.mf_sink_k, elems * sizeof(uint16_t), error) ||
+                !transfer(image.mf_sink_v.data(), st.mf_sink_v, elems * sizeof(uint16_t), error)) {
+                image.mf_sink_k.clear();
+                image.mf_sink_v.clear();
+                return false;
+            }
+            image.mf_sink_mask = mask;
+        }
+    }
     return true;
 }
 
@@ -241,7 +262,19 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
             })) return false;
     // VRAM slots still contain the outgoing conversation. Resolve must refill
     // them from the restored authoritative pools before any attention reads.
-    if (st.mf_sink_mask != nullptr) dpct::get_in_order_queue().memset(st.mf_sink_mask, 0, sizeof(uint32_t)).wait();
+    if (st.mf_sink_mask != nullptr) {
+        const size_t elems = (size_t) strata::kernels::kManifoldNumSinks * (size_t) g.n_head_kv * (size_t) g.head_dim;
+        const uint32_t upto_mask = upto <= 0 ? 0u : (upto >= strata::kernels::kManifoldNumSinks ? ((1u << strata::kernels::kManifoldNumSinks) - 1u) : ((1u << (unsigned) upto) - 1u));
+        const uint32_t mask = image.mf_sink_mask & upto_mask;
+        if (st.kv_manifold_bits != 0 && mask != 0 && st.mf_sink_k != nullptr && st.mf_sink_v != nullptr &&
+            image.mf_sink_k.size() == elems && image.mf_sink_v.size() == elems) {
+            if (!transfer(st.mf_sink_k, image.mf_sink_k.data(), elems * sizeof(uint16_t), error) ||
+                !transfer(st.mf_sink_v, image.mf_sink_v.data(), elems * sizeof(uint16_t), error) ||
+                !transfer(st.mf_sink_mask, &mask, sizeof(uint32_t), error)) return false;
+        } else {
+            dpct::get_in_order_queue().memset(st.mf_sink_mask, 0, sizeof(uint32_t)).wait();
+        }
+    }
     if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, nullptr);
     if (st.kv_mode == 2 && upto > 0) {
         auto shapes = strata::kernels::qsa_real_shapes();

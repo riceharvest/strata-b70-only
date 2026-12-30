@@ -10256,7 +10256,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             if (st.kv_manifold_bits != 0)
                                 strata::kernels::kv_append_manifold(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc,
                                                                     st.kv_manifold_bits, s, cs, host_w,
-                                                                    staged ? &m.stage : nullptr);
+                                                                    staged ? &m.stage : nullptr, st.mf_sink_k,
+                                                                    st.mf_sink_v, st.mf_sink_mask);
                             else if (st.kv_q4)
                                 strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, cs,
                                                               host_w, staged ? &m.stage : nullptr);

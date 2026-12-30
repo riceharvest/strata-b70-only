@@ -168,6 +168,48 @@ int main() {
         CHECK(std::fabs(ratio[b] - 1.0) < 2e-3, "manifold_%db key projection bias %.6f", b + 2, ratio[b]);
     }
 
+    // 5. Adversarial scale overflow, NaN, and Inf clamping across all 4 formats (Key & Value)
+    {
+        float extreme[256], huge_sq[256], with_nan[256], with_inf[256];
+        for (int i = 0; i < 256; ++i) {
+            const float sign = (i & 1) ? -1.0f : 1.0f;
+            extreme[i] = sign * 1.0e5f;
+            huge_sq[i] = sign * 1.0e20f;
+            with_nan[i] = 1.0f;
+            with_inf[i] = 1.0f;
+        }
+        with_nan[7] = std::nanf("");
+        with_inf[13] = INFINITY;
+
+        // Direct manifold_optimal_scale checks (near-orthogonal Key yy/cy > 65504, NaN, +Inf, -Inf)
+        CHECK(k::manifold_optimal_scale(1e10f, 1.0f, 100.0f, 1e3f, false) == 65504.0f, "key overflow not clamped");
+        CHECK(k::manifold_optimal_scale(1e12f, 1e10f, 100.0f, 1e5f, true) == 65504.0f, "value overflow not clamped");
+        CHECK(k::manifold_optimal_scale(std::nanf(""), 1.0f, 1.0f, std::nanf(""), false) == 0.0f, "NaN scale not zeroed");
+        CHECK(k::manifold_optimal_scale(INFINITY, 1.0f, 1.0f, INFINITY, false) == 65504.0f, "+Inf scale not clamped");
+
+        const float* cases[4] = {extreme, huge_sq, with_nan, with_inf};
+        float out[256];
+        for (int ci = 0; ci < 4; ++ci) {
+            for (bool is_val : {false, true}) {
+                k::block_manifold_2b b2{}; k::quantize_block_manifold_2b_host(cases[ci], b2, is_val); k::dequantize_block_manifold_2b_host(b2, out);
+                CHECK((b2.d & 0x7C00u) != 0x7C00u, "2b adv[%d] is_val=%d emitted non-finite FP16 scale 0x%04x", ci, (int) is_val, b2.d);
+                for (float v : out) CHECK(std::isfinite(v), "2b adv[%d] non-finite dequant", ci);
+
+                k::block_manifold_3b b3{}; k::quantize_block_manifold_3b_host(cases[ci], b3, is_val); k::dequantize_block_manifold_3b_host(b3, out);
+                CHECK((b3.d & 0x7C00u) != 0x7C00u, "3b adv[%d] is_val=%d emitted non-finite FP16 scale 0x%04x", ci, (int) is_val, b3.d);
+                for (float v : out) CHECK(std::isfinite(v), "3b adv[%d] non-finite dequant", ci);
+
+                k::block_manifold_4b b4{}; k::quantize_block_manifold_4b_host(cases[ci], b4, is_val); k::dequantize_block_manifold_4b_host(b4, out);
+                CHECK((b4.d & 0x7C00u) != 0x7C00u, "4b adv[%d] is_val=%d emitted non-finite FP16 scale 0x%04x", ci, (int) is_val, b4.d);
+                for (float v : out) CHECK(std::isfinite(v), "4b adv[%d] non-finite dequant", ci);
+
+                k::block_manifold_5b b5{}; k::quantize_block_manifold_5b_host(cases[ci], b5, is_val); k::dequantize_block_manifold_5b_host(b5, out);
+                CHECK((b5.d & 0x7C00u) != 0x7C00u, "5b adv[%d] is_val=%d emitted non-finite FP16 scale 0x%04x", ci, (int) is_val, b5.d);
+                for (float v : out) CHECK(std::isfinite(v), "5b adv[%d] non-finite dequant", ci);
+            }
+        }
+    }
+
     if (g_fail > 0) {
         std::fprintf(stderr, "kv_manifold_test FAILED (%d failures)\n", g_fail);
         return 1;

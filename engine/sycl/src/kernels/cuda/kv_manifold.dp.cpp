@@ -194,7 +194,10 @@ __dpct_inline__ void kv_gather_manifold_kernel(const uint8_t* __restrict__ k_mf,
                                                const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                                                const int32_t* __restrict__ step, int kv_heads, int head_dim,
                                                int page_size, uint16_t* __restrict__ k_scratch,
-                                               uint16_t* __restrict__ v_scratch) {
+                                               uint16_t* __restrict__ v_scratch,
+                                               const uint16_t* __restrict__ mf_sink_k,
+                                               const uint16_t* __restrict__ mf_sink_v,
+                                               const uint32_t* __restrict__ mf_sink_mask) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const long long n_ids = (long long) *(step + kStepWidth);
     const long long row_idx = (long long) item_ct1.get_group(2);
@@ -206,6 +209,16 @@ __dpct_inline__ void kv_gather_manifold_kernel(const uint8_t* __restrict__ k_mf,
     const int h = (int) (row_idx % kv_heads);
 
     const int cell = ids[id];
+    const long long dst_offset = ((id * kv_heads + h) * head_dim) + t;
+    const bool sink_hit = cell >= 0 && cell < kManifoldNumSinks && mf_sink_mask != nullptr &&
+                          ((((*mf_sink_mask) >> (unsigned) cell) & 1u) != 0u);
+    const long long sink_off = ((long long) cell * kv_heads + h) * head_dim + t;
+    if (sink_hit && mf_sink_k != nullptr && mf_sink_v != nullptr) {
+        k_scratch[dst_offset] = mf_sink_k[sink_off];
+        v_scratch[dst_offset] = mf_sink_v[sink_off];
+        return;
+    }
+
     const long long page = (long long) table[cell / page_size];
     const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
 
@@ -248,9 +261,8 @@ __dpct_inline__ void kv_gather_manifold_kernel(const uint8_t* __restrict__ k_mf,
         kv = manifold_cb5((uint8_t) ((ku >> (m * 5)) & 0x1Fu)) * f32_from_f16(kb->d);
         vv = manifold_cb5((uint8_t) ((vu >> (m * 5)) & 0x1Fu)) * f32_from_f16(vb->d);
     }
-    const long long dst_offset = ((id * kv_heads + h) * head_dim) + t;
-    k_scratch[dst_offset] = f16_from_f32(kv);
-    v_scratch[dst_offset] = f16_from_f32(vv);
+    k_scratch[dst_offset] = (sink_hit && mf_sink_k != nullptr) ? mf_sink_k[sink_off] : f16_from_f32(kv);
+    v_scratch[dst_offset] = (sink_hit && mf_sink_v != nullptr) ? mf_sink_v[sink_off] : f16_from_f32(vv);
 }
 
 void need_manifold_256(const QsaShapes& s, int bits, const char* what) {
@@ -329,7 +341,8 @@ void kv_append_manifold(uint8_t* k_mf, uint8_t* v_mf, const int32_t* page_table,
 
 void kv_gather_manifold_step(const uint8_t* k_mf, const uint8_t* v_mf, const int32_t* page_table, const int32_t* ids,
                              const int32_t* step, int64_t cap, int bits, const QsaShapes& s, uint16_t* k_scratch,
-                             uint16_t* v_scratch, void* stream) {
+                             uint16_t* v_scratch, void* stream, const uint16_t* mf_sink_k, const uint16_t* mf_sink_v,
+                             const uint32_t* mf_sink_mask) {
     if (cap <= 0) return;
     need_manifold_256(s, bits, "kv_gather_manifold");
     const dpct::dim3 grid((unsigned) (cap * s.n_head_kv), 1u, 1u);
@@ -341,7 +354,8 @@ void kv_gather_manifold_step(const uint8_t* k_mf, const uint8_t* v_mf, const int
             ->template parallel_for<dpct_kernel_name<class kv_gather_manifold_sycl_kernel, std::integral_constant<int, B>>>(
                 sycl::nd_range<3>(grid * sycl::range(1, 1, kManifoldDim), sycl::range(1, 1, kManifoldDim)), exp_props,
                 [=](sycl::nd_item<3>) {
-                    kv_gather_manifold_kernel<B>(k_mf, v_mf, page_table, ids, step, nkv, hd, ps, k_scratch, v_scratch);
+                    kv_gather_manifold_kernel<B>(k_mf, v_mf, page_table, ids, step, nkv, hd, ps, k_scratch, v_scratch,
+                                                 mf_sink_k, mf_sink_v, mf_sink_mask);
                 });
     };
     if (bits == 2) launch(std::integral_constant<int, 2>{});

@@ -198,7 +198,10 @@ template <int BITS>
 __global__ void kv_gather_manifold_kernel(const uint8_t* __restrict__ k_mf, const uint8_t* __restrict__ v_mf,
                                           const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                                           const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
-                                          uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
+                                          uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch,
+                                          const uint16_t* __restrict__ mf_sink_k,
+                                          const uint16_t* __restrict__ mf_sink_v,
+                                          const uint32_t* __restrict__ mf_sink_mask) {
     const long long n_ids = (long long) __ldg(step + kStepWidth);
     const long long row_idx = (long long) blockIdx.x;
     const long long total = n_ids * kv_heads;
@@ -209,6 +212,16 @@ __global__ void kv_gather_manifold_kernel(const uint8_t* __restrict__ k_mf, cons
     const int h = (int) (row_idx % kv_heads);
 
     const int cell = ids[id];
+    const long long dst_offset = ((id * kv_heads + h) * head_dim) + t;
+    const bool sink_hit = cell >= 0 && cell < kManifoldNumSinks && mf_sink_mask != nullptr &&
+                          (((__ldg(mf_sink_mask) >> (unsigned) cell) & 1u) != 0u);
+    const long long sink_off = ((long long) cell * kv_heads + h) * head_dim + t;
+    if (sink_hit && mf_sink_k != nullptr && mf_sink_v != nullptr) {
+        k_scratch[dst_offset] = mf_sink_k[sink_off];
+        v_scratch[dst_offset] = mf_sink_v[sink_off];
+        return;
+    }
+
     const long long page = (long long) table[cell / page_size];
     const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
 
@@ -251,9 +264,8 @@ __global__ void kv_gather_manifold_kernel(const uint8_t* __restrict__ k_mf, cons
         kv = manifold_cb5((uint8_t) ((ku >> (m * 5)) & 0x1Fu)) * f32_from_f16(kb->d);
         vv = manifold_cb5((uint8_t) ((vu >> (m * 5)) & 0x1Fu)) * f32_from_f16(vb->d);
     }
-    const long long dst_offset = ((id * kv_heads + h) * head_dim) + t;
-    k_scratch[dst_offset] = f16_from_f32(kv);
-    v_scratch[dst_offset] = f16_from_f32(vv);
+    k_scratch[dst_offset] = (sink_hit && mf_sink_k != nullptr) ? mf_sink_k[sink_off] : f16_from_f32(kv);
+    v_scratch[dst_offset] = (sink_hit && mf_sink_v != nullptr) ? mf_sink_v[sink_off] : f16_from_f32(vv);
 }
 
 void need_manifold_256(const QsaShapes& s, int bits, const char* what) {
@@ -322,7 +334,8 @@ void kv_append_manifold(uint8_t* k_mf, uint8_t* v_mf, const int32_t* page_table,
 
 void kv_gather_manifold_step(const uint8_t* k_mf, const uint8_t* v_mf, const int32_t* page_table, const int32_t* ids,
                              const int32_t* step, int64_t cap, int bits, const QsaShapes& s, uint16_t* k_scratch,
-                             uint16_t* v_scratch, void* stream) {
+                             uint16_t* v_scratch, void* stream, const uint16_t* mf_sink_k, const uint16_t* mf_sink_v,
+                             const uint32_t* mf_sink_mask) {
     if (cap <= 0) return;
     need_manifold_256(s, bits, "kv_gather_manifold");
     const unsigned grid_x = (unsigned) (cap * s.n_head_kv);
@@ -330,7 +343,7 @@ void kv_gather_manifold_step(const uint8_t* k_mf, const uint8_t* v_mf, const int
         constexpr int B = decltype(tag)::value;
         kv_gather_manifold_kernel<B><<<grid_x, kManifoldDim, 0, (cudaStream_t) stream>>>(
             k_mf, v_mf, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, k_scratch,
-            v_scratch);
+            v_scratch, mf_sink_k, mf_sink_v, mf_sink_mask);
     };
     if (bits == 2) launch(std::integral_constant<int, 2>{});
     else if (bits == 3) launch(std::integral_constant<int, 3>{});
